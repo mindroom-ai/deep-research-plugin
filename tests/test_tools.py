@@ -18,9 +18,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 import pytest
-
 from mindroom.config.agent import AgentConfig
-from mindroom.config.main import Config, load_config
+from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.message_target import MessageTarget
@@ -30,6 +29,11 @@ from mindroom.tool_system.metadata import get_tool_by_name as resolve_tool_by_na
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins, prepare_plugins, publish_plugins
 from mindroom.tool_system.registry import plugin_module_registrations
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+
+try:
+    from mindroom.config.runtime import load_config
+except ImportError:
+    from mindroom.config.main import load_config
 
 if TYPE_CHECKING:
     from types import ModuleType
