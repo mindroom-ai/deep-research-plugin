@@ -8,6 +8,7 @@ import inspect
 import json
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -29,6 +30,7 @@ from mindroom.plugin_api import (
     get_tool_by_name,
     get_tool_runtime_context,
     register_tool_with_metadata,
+    report_tool_progress,
     resolve_turn_model,
     tool,
     toolkit_functions,
@@ -202,7 +204,8 @@ MIN_PAGE_CHAR_LIMIT = 10_000
 MAX_PAGE_CHAR_LIMIT = 600_000
 MIN_REPORT_TOKEN_CAP = 2_000
 MAX_REPORT_TOKEN_CAP = 64_000
-PROGRESS_EMIT_TIMEOUT_SECONDS = 2.0
+PROGRESS_CHAR_LIMIT = 1_000
+PROGRESS_DETAIL_CHAR_LIMIT = 350
 
 
 def _payload(status: str, tool: str = TOOL_NAME, **kwargs: object) -> str:
@@ -562,51 +565,33 @@ def _authored_tool_overrides(context: ToolRuntimeContext, tool_name: str) -> dic
     return {}
 
 
-async def _emit_message(
-    context: ToolRuntimeContext, text: str, *, timeout_seconds: float = PROGRESS_EMIT_TIMEOUT_SECONDS
-) -> None:
-    message_sender = context.hooks.message_sender
-    if message_sender is None:
-        return
-    if timeout_seconds <= 0:
-        LOGGER.warning("deep_research_progress_emit_skipped_budget_exhausted")
-        return
-    try:
-        async with asyncio.timeout(min(PROGRESS_EMIT_TIMEOUT_SECONDS, timeout_seconds)):
-            await message_sender(
-                context.room_id,
-                text,
-                context.resolved_thread_id or context.thread_id,
-                "deep-research:progress",
-                None,
-                trigger_dispatch=False,
-            )
-    except TimeoutError:
-        LOGGER.warning("deep_research_progress_emit_timeout")
-    except Exception as exc:
-        LOGGER.warning("deep_research_progress_emit_failed", error=str(exc))
+def _truncate_progress_line(text: str, max_chars: int) -> str:
+    line = " ".join(text.split())
+    return f"{_truncate(line, max_chars - 1)}…" if len(line) > max_chars else line
 
 
 def _format_round_progress(event: dict[str, object], *, verbose: bool) -> str:
-    thought = str(event.get("thought") or "").replace("\n", " ")
-    if len(thought) > 80:
-        thought = thought[:77].rstrip() + "..."
+    thought = _truncate_progress_line(str(event.get("thought") or ""), 80)
     confidence = float(event.get("confidence") or 0)
     researcher = event.get("researcher")
     prefix = f"researcher {researcher} · " if researcher else ""
     open_questions = int(event.get("open_questions") or 0)
     open_note = f" · {open_questions} open" if open_questions else ""
-    line = f"{prefix}round {event['round']}/{event['max_rounds']} · {confidence:.2f}{open_note} · {thought}"
+    line = f"{prefix}round {event['round']}/{event['max_rounds']} · {confidence:.2f}{open_note}"
+    if thought:
+        line += f" · {thought}"
     if not verbose:
         return line
     queries = event.get("search_queries")
     urls = event.get("read_urls")
-    details: list[str] = []
-    if queries:
-        details.append(f"queries={queries}")
-    if urls:
-        details.append(f"urls={urls}")
-    return line if not details else f"{line}\n" + "\n".join(details)
+    lines = [line]
+    if isinstance(queries, list) and queries:
+        summary = "; ".join(f"[{query['kind']}] {query['query']}" for query in queries)
+        lines.append(_truncate_progress_line(f"Queries: {summary}", PROGRESS_DETAIL_CHAR_LIMIT))
+    if isinstance(urls, list) and urls:
+        summary = "; ".join(urls)
+        lines.append(_truncate_progress_line(f"URLs: {summary}", PROGRESS_DETAIL_CHAR_LIMIT))
+    return "\n".join(lines)
 
 
 class DeepResearchTools(Toolkit):
@@ -821,9 +806,6 @@ class DeepResearchTools(Toolkit):
 
         wrapper_start = time.monotonic()
 
-        def remaining_wall_clock_seconds() -> float:
-            return max(0.0, wall_clock_seconds - (time.monotonic() - wrapper_start))
-
         async def reason_fn(prompt: str) -> object:
             return await _ask_model(live_model, prompt, schema=ResearchStep)
 
@@ -855,23 +837,24 @@ class DeepResearchTools(Toolkit):
             title, text = _extract_text_from_website_payload(await _call_tool_function(read_url, url))
             return Page(url=url, title=title or url, text=_truncate(text, page_char_limit))
 
+        progress_entries: deque[str] = deque()
+
+        def report_progress(entry: str) -> None:
+            # Reports replace the preview. Keep whole entries and don't yield between appending and reporting.
+            progress_entries.append(entry)
+            text = "\n".join(progress_entries)
+            while len(text) > PROGRESS_CHAR_LIMIT and len(progress_entries) > 1:
+                progress_entries.popleft()
+                text = "\n".join(progress_entries)
+            report_tool_progress(text)
+
         async def emit_fn(event: dict[str, object]) -> None:
-            if verbosity == "silent":
-                return
-            await _emit_message(
-                context,
-                _format_round_progress(event, verbose=verbosity == "verbose"),
-                timeout_seconds=remaining_wall_clock_seconds(),
-            )
+            report_progress(_format_round_progress(event, verbose=verbosity == "verbose"))
 
         try:
             if verbosity != "silent":
                 researchers_note = f" · {parallel_researchers} researchers" if parallel_researchers > 1 else ""
-                await _emit_message(
-                    context,
-                    f"deep_research started · {max_rounds} rounds · {model_name}{researchers_note}",
-                    timeout_seconds=remaining_wall_clock_seconds(),
-                )
+                report_progress(f"Starting deep research · round limit: {max_rounds}{researchers_note}")
             loop_kwargs: dict[str, object] = {
                 "question": normalized_question,
                 "max_rounds": max_rounds,
@@ -881,7 +864,7 @@ class DeepResearchTools(Toolkit):
                 "search_fn": search_fn,
                 "read_fn": read_fn,
                 "synthesize_fn": synthesize_fn,
-                "emit_fn": emit_fn,
+                "emit_fn": emit_fn if verbosity != "silent" else None,
                 "budget_start": wrapper_start,
                 "max_queries_per_round": max_queries_per_round,
                 "results_per_query": results_per_query,
@@ -894,12 +877,6 @@ class DeepResearchTools(Toolkit):
                 result = await run_heavy_research_loop(researchers=parallel_researchers, **loop_kwargs)
             else:
                 result = await run_research_loop(**loop_kwargs)
-            if verbosity != "silent":
-                await _emit_message(
-                    context,
-                    f"deep_research done · {result.stopped_reason} · {result.rounds_used} rounds",
-                    timeout_seconds=remaining_wall_clock_seconds(),
-                )
             result.elapsed_seconds = time.monotonic() - wrapper_start
             result.warnings = channel_warnings + result.warnings
         except Exception as exc:

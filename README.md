@@ -16,7 +16,7 @@ Ask one hard question and `deep_research` searches, reads primary sources, compr
 
 > **Prompt:** Compare HTTP/3 adoption and fallback latency across Cloudflare, Fastly, and AWS CloudFront.
 >
-> **Streamed progress:** `round 3/100 · 0.65 · 1 open · Reading primary docs to verify UDP fallback timing`
+> **Live tool preview:** `round 3/100 · 0.65 · 1 open · Reading primary docs to verify UDP fallback timing`
 >
 > **Report excerpt:** CloudFront documents 0-RTT handshake reductions on repeat connections [1], while Fastly details Happy Eyeballs fallback when UDP is blocked [2].
 
@@ -45,7 +45,7 @@ agents:
 ```
 
 Update later with `mindroom plugins update deep-research-plugin`.
-Needs MindRoom v2026.10.715 or later.
+Requires MindRoom Plugin API 1.55 or later in the 1.x series for `mindroom.plugin_api.report_tool_progress`.
 No extra Python dependencies or external research services are required.
 
 ## Tools
@@ -55,6 +55,9 @@ The plugin registers the `deep_research` toolkit exposing one agent tool:
 | Tool | Purpose |
 |------|---------|
 | `deep_research(question, ...)` | Run a bounded, multi-round research loop for one question and return a JSON envelope with a cited Markdown report, verified sources, confidence, stats, and warnings. |
+
+With `verbosity="progress"` or `"verbose"`, updates appear in MindRoom's live tool preview and in job progress for background runs.
+The plugin posts no separate progress messages, so setups without live tool frames won't see research updates in the room mid-run.
 
 ## Settings
 
@@ -75,7 +78,7 @@ Configure optional settings on the agent's `deep_research` entry in `config.yaml
 | `max_rounds` | `100` | Clamped `1`–`100`. Soft cap on reasoning rounds. |
 | `wall_clock_seconds` | `9000` | Clamped `60`–`9000` (150 min). Hard deadline; search rounds stop early to reserve time for synthesis. |
 | `model` | `None` | Model alias from `models:`; defaults to the calling agent's active model. |
-| `verbosity` | `"progress"` | `"progress"` streams per-round status lines; `"verbose"` adds planned queries and read URLs; `"silent"` returns only the final report. |
+| `verbosity` | `"progress"` | `"progress"` shows recent per-round status; `"verbose"` adds planned queries and read URLs; `"silent"` reports no live progress. |
 | `max_queries_per_round` | `5` | Clamped `1`–`10`. Maximum planned search queries per round. |
 | `results_per_query` | `10` | Clamped `1`–`30`. Candidate hits requested per query. |
 | `max_reads_per_round` | `10` | Clamped `1`–`20`. Maximum URLs read per round. |

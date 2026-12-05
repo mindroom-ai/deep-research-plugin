@@ -1,4 +1,5 @@
 {
   "name": "deep-research",
-  "tools_module": "tools.py"
+  "tools_module": "tools.py",
+  "mindroom_plugin_api": "1.55"
 }

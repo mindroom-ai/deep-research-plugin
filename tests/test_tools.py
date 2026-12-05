@@ -27,6 +27,7 @@ from mindroom.plugin_api import HookBindings, Toolkit, ToolValue, tool, toolkit_
 from mindroom.tool_system.declarations import SetupType, ToolStatus
 from mindroom.tool_system.metadata import get_tool_by_name as resolve_tool_by_name
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins, prepare_plugins, publish_plugins
+from mindroom.tool_system.progress import tool_progress_reporter
 from mindroom.tool_system.registry import plugin_module_registrations
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 
@@ -385,28 +386,73 @@ async def test_unknown_extract_model_returns_error_envelope() -> None:
 
 
 @pytest.mark.asyncio
-async def test_parallel_researchers_dispatches_heavy_mode() -> None:
+async def test_parallel_researchers_share_rolling_progress_in_heavy_mode() -> None:
     module = _load_tools_module()
     tools = module.DeepResearchTools()
+    sender = AsyncMock()
+    updates: list[str] = []
+
+    async def fake_heavy_loop(researchers: int, **kwargs: Any) -> Any:
+        assert researchers == 3
+        await asyncio.gather(
+            *(
+                kwargs["emit_fn"]({"round": 1, "max_rounds": 3, "confidence": 0.5, "researcher": num})
+                for num in range(1, researchers + 1)
+            ),
+        )
+        return _result(module, rounds_used=3)
 
     with (
-        tool_runtime_context(_tool_context(sender=AsyncMock())),
+        tool_runtime_context(_tool_context(sender=sender)),
+        tool_progress_reporter(updates.append),
         patch.object(module, "build_model_provider", return_value=object()),
         patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
         patch.object(module, "run_research_loop", AsyncMock()) as single_mock,
-        patch.object(module, "run_heavy_research_loop", AsyncMock(return_value=_result(module))) as heavy_mock,
+        patch.object(module, "run_heavy_research_loop", side_effect=fake_heavy_loop),
     ):
-        result = json.loads(await tools.deep_research("What?", parallel_researchers=3))
+        result = json.loads(await tools.deep_research("What?", max_rounds=3, parallel_researchers=3))
 
     assert result["status"] == "ok"
     single_mock.assert_not_called()
-    assert heavy_mock.call_args.kwargs["researchers"] == 3
+    sender.assert_not_called()
+    assert len(updates) == 4
+    lines = updates[-1].splitlines()
+    assert lines[0] == "Starting deep research · round limit: 3 · 3 researchers"
+    assert set(lines[1:]) == {f"researcher {num} · round 1/3 · 0.50" for num in range(1, 4)}
+    assert updates == ["\n".join(lines[:count]) for count in range(1, 5)]
 
 
 def test_round_progress_includes_researcher_prefix_in_heavy_mode() -> None:
     module = _load_tools_module()
     event = {"round": 2, "max_rounds": 9, "thought": "t", "confidence": 0.3, "researcher": 2}
     assert module._format_round_progress(event, verbose=False).startswith("researcher 2 · round 2/9")
+
+
+def test_round_progress_keeps_the_prefix_of_an_unspaced_cjk_thought() -> None:
+    module = _load_tools_module()
+    thought = "正在核查原始研究资料" * 10
+    event = {"round": 2, "max_rounds": 9, "thought": thought, "confidence": 0.3}
+
+    assert module._format_round_progress(event, verbose=False) == f"round 2/9 · 0.30 · {thought[:79]}…"
+
+
+def test_verbose_round_progress_keeps_prefixes_of_oversized_queries_and_urls() -> None:
+    module = _load_tools_module()
+    query = "primary-source-" * 25
+    url = "https://example.com/" + "x" * 345
+    event = {
+        "round": 2,
+        "max_rounds": 9,
+        "confidence": 0.3,
+        "search_queries": [{"query": query, "kind": "web"}],
+        "read_urls": [url, "https://example.org/source"],
+    }
+
+    assert module._format_round_progress(event, verbose=True).splitlines() == [
+        "round 2/9 · 0.30",
+        f"{('Queries: [web] ' + query)[:349]}…",
+        f"{('URLs: ' + url)[:349]}…",
+    ]
 
 
 @pytest.mark.asyncio
@@ -427,130 +473,82 @@ async def test_ground_fn_is_wired_into_loop_kwargs() -> None:
 
 
 @pytest.mark.asyncio
-async def test_verbosity_silent_sends_no_progress_messages() -> None:
+@pytest.mark.parametrize("verbosity", ["silent", "progress", "verbose"])
+async def test_verbosity_controls_rolling_tool_progress(verbosity: str) -> None:
     module = _load_tools_module()
     tools = module.DeepResearchTools()
     sender = AsyncMock()
+    updates: list[str] = []
 
     async def fake_loop(**kwargs: Any) -> Any:
-        await kwargs["emit_fn"]({"round": 1, "max_rounds": 1, "thought": "x", "confidence": 0.1})
-        return _result(module)
+        if emit := kwargs["emit_fn"]:
+            await emit(
+                {
+                    "round": 1,
+                    "max_rounds": 7,
+                    "thought": "Read\n\tprimary sources",
+                    "confidence": 0.5,
+                    "open_questions": 1,
+                    "search_queries": [{"query": "test query", "kind": "web"}],
+                    "read_urls": ["https://example.com/source"],
+                },
+            )
+            for num in range(2, 8):
+                await emit({"round": num, "max_rounds": 7, "confidence": 0.82})
+        return _result(module, rounds_used=7)
 
     with (
         tool_runtime_context(_tool_context(sender=sender)),
+        tool_progress_reporter(updates.append),
         patch.object(module, "build_model_provider", return_value=object()),
         patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
         patch.object(module, "run_research_loop", side_effect=fake_loop),
     ):
-        result = json.loads(await tools.deep_research("What?", verbosity="silent"))
+        result = json.loads(await tools.deep_research("What?", max_rounds=7, verbosity=verbosity))
 
     assert result["status"] == "ok"
-    sender.assert_not_awaited()
+    sender.assert_not_called()
+    if verbosity == "silent":
+        assert updates == []
+        return
+    first_round = "round 1/7 · 0.50 · 1 open · Read primary sources"
+    if verbosity == "verbose":
+        first_round += "\nQueries: [web] test query\nURLs: https://example.com/source"
+    entries = [
+        "Starting deep research · round limit: 7",
+        first_round,
+        *(f"round {num}/7 · 0.82" for num in range(2, 8)),
+    ]
+    assert updates == ["\n".join(entries[:count]) for count in range(1, len(entries) + 1)]
 
 
 @pytest.mark.asyncio
-async def test_verbosity_progress_sends_start_round_and_done() -> None:
+async def test_verbose_progress_keeps_recent_rounds_within_preview_budget() -> None:
     module = _load_tools_module()
     tools = module.DeepResearchTools()
-    sender = AsyncMock()
+    updates: list[str] = []
+    url = "https://example.com/" + "x" * 250
 
     async def fake_loop(**kwargs: Any) -> Any:
-        await kwargs["emit_fn"](
-            {
-                "round": 1,
-                "max_rounds": 3,
-                "thought": "short thought",
-                "confidence": 0.5,
-                "next_action": "finish",
-                "search_queries": [],
-                "read_urls": [],
-            },
-        )
-        return _result(module)
+        for num in range(1, 7):
+            await kwargs["emit_fn"](
+                {"round": num, "max_rounds": 6, "confidence": 0.5, "read_urls": [url]},
+            )
+        return _result(module, rounds_used=6)
 
     with (
-        tool_runtime_context(_tool_context(sender=sender)),
+        tool_runtime_context(_tool_context()),
+        tool_progress_reporter(updates.append),
         patch.object(module, "build_model_provider", return_value=object()),
         patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
         patch.object(module, "run_research_loop", side_effect=fake_loop),
     ):
-        await tools.deep_research("What?", max_rounds=3)
-
-    assert sender.await_count == 3
-    sent_texts = [call.args[1] for call in sender.await_args_list]
-    assert sent_texts[0].startswith("deep_research started")
-    assert sent_texts[1].startswith("round 1/3")
-    assert sent_texts[2].startswith("deep_research done")
-
-
-@pytest.mark.asyncio
-async def test_progress_message_failures_do_not_abort_research() -> None:
-    module = _load_tools_module()
-    tools = module.DeepResearchTools()
-    sender = AsyncMock(side_effect=RuntimeError("matrix down"))
-
-    with (
-        tool_runtime_context(_tool_context(sender=sender)),
-        patch.object(module, "build_model_provider", return_value=object()),
-        patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
-        patch.object(module, "run_research_loop", AsyncMock(return_value=_result(module))),
-    ):
-        result = json.loads(await tools.deep_research("What?", verbosity="progress"))
+        result = json.loads(await tools.deep_research("What?", max_rounds=6, verbosity="verbose"))
 
     assert result["status"] == "ok"
-    assert sender.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_start_and_done_progress_emit_timeouts_do_not_hang_tool() -> None:
-    module = _load_tools_module()
-    tools = module.DeepResearchTools()
-
-    async def never_send(*_args: Any, **_kwargs: Any) -> None:
-        await asyncio.Event().wait()
-
-    sender = AsyncMock(side_effect=never_send)
-
-    with (
-        tool_runtime_context(_tool_context(sender=sender)),
-        patch.object(module, "PROGRESS_EMIT_TIMEOUT_SECONDS", 0.01),
-        patch.object(module, "build_model_provider", return_value=object()),
-        patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
-        patch.object(module, "run_research_loop", AsyncMock(return_value=_result(module))),
-    ):
-        raw = await asyncio.wait_for(tools.deep_research("What?", verbosity="progress"), timeout=0.2)
-
-    result = json.loads(raw)
-    assert result["status"] == "ok"
-    assert sender.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_start_and_done_progress_emits_share_wall_clock_budget() -> None:
-    module = _load_tools_module()
-    tools = module.DeepResearchTools()
-
-    async def never_send(*_args: Any, **_kwargs: Any) -> None:
-        await asyncio.Event().wait()
-
-    sender = AsyncMock(side_effect=never_send)
-
-    with (
-        tool_runtime_context(_tool_context(sender=sender)),
-        patch.object(module, "clamp_int", side_effect=lambda value, minimum, maximum: value),
-        patch.object(module, "build_model_provider", return_value=object()),
-        patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
-        patch.object(module, "run_research_loop", AsyncMock(return_value=_result(module))),
-    ):
-        raw = await asyncio.wait_for(
-            tools.deep_research("What?", wall_clock_seconds=0.03, verbosity="progress"),
-            timeout=0.2,
-        )
-
-    result = json.loads(raw)
-    assert result["status"] == "ok"
-    assert result["elapsed_seconds"] < 0.2
-    assert sender.await_count <= 2
+    assert len(updates) == 7
+    assert all(len(text) <= 1000 for text in updates)
+    assert updates[-1] == "\n".join(f"round {num}/6 · 0.50\nURLs: {url}" for num in (4, 5, 6))
 
 
 @pytest.mark.asyncio
@@ -1189,6 +1187,7 @@ async def test_a_search_kind_the_tool_lacks_is_dropped_and_falls_back_to_web() -
 async def test_a_run_whose_every_search_failed_and_found_no_sources_is_an_error() -> None:
     module = _load_tools_module()
     tools = module.DeepResearchTools()
+    updates: list[str] = []
     failed = _result(module)
     failed.sources = []
     failed.sources_used = 0
@@ -1197,15 +1196,17 @@ async def test_a_run_whose_every_search_failed_and_found_no_sources_is_an_error(
 
     with (
         tool_runtime_context(_tool_context(sender=AsyncMock())),
+        tool_progress_reporter(updates.append),
         patch.object(module, "build_model_provider", return_value=object()),
         patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
         patch.object(module, "run_research_loop", AsyncMock(return_value=failed)),
     ):
-        result = json.loads(await tools.deep_research("What?"))
+        result = json.loads(await tools.deep_research("What?", max_rounds=1))
 
     assert result["status"] == "error"
     assert result["message"] == "Every search failed, so deep_research found no sources."
     assert result["warnings"] == ["seed search failed: quota exceeded"]
+    assert updates == ["Starting deep research · round limit: 1"]
 
 
 @pytest.mark.asyncio
