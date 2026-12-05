@@ -11,7 +11,6 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from textwrap import shorten
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ValidationError, field_validator, model_validator
@@ -566,8 +565,13 @@ def _authored_tool_overrides(context: ToolRuntimeContext, tool_name: str) -> dic
     return {}
 
 
+def _truncate_progress_line(text: str, max_chars: int) -> str:
+    line = " ".join(text.split())
+    return f"{_truncate(line, max_chars - 1)}…" if len(line) > max_chars else line
+
+
 def _format_round_progress(event: dict[str, object], *, verbose: bool) -> str:
-    thought = shorten(str(event.get("thought") or ""), 80, placeholder=" …")
+    thought = _truncate_progress_line(str(event.get("thought") or ""), 80)
     confidence = float(event.get("confidence") or 0)
     researcher = event.get("researcher")
     prefix = f"researcher {researcher} · " if researcher else ""
@@ -583,10 +587,10 @@ def _format_round_progress(event: dict[str, object], *, verbose: bool) -> str:
     lines = [line]
     if isinstance(queries, list) and queries:
         summary = "; ".join(f"[{query['kind']}] {query['query']}" for query in queries)
-        lines.append(shorten(f"Queries: {summary}", PROGRESS_DETAIL_CHAR_LIMIT, placeholder=" …"))
+        lines.append(_truncate_progress_line(f"Queries: {summary}", PROGRESS_DETAIL_CHAR_LIMIT))
     if isinstance(urls, list) and urls:
         summary = "; ".join(urls)
-        lines.append(shorten(f"URLs: {summary}", PROGRESS_DETAIL_CHAR_LIMIT, placeholder=" …"))
+        lines.append(_truncate_progress_line(f"URLs: {summary}", PROGRESS_DETAIL_CHAR_LIMIT))
     return "\n".join(lines)
 
 

@@ -428,6 +428,33 @@ def test_round_progress_includes_researcher_prefix_in_heavy_mode() -> None:
     assert module._format_round_progress(event, verbose=False).startswith("researcher 2 · round 2/9")
 
 
+def test_round_progress_keeps_the_prefix_of_an_unspaced_cjk_thought() -> None:
+    module = _load_tools_module()
+    thought = "正在核查原始研究资料" * 10
+    event = {"round": 2, "max_rounds": 9, "thought": thought, "confidence": 0.3}
+
+    assert module._format_round_progress(event, verbose=False) == f"round 2/9 · 0.30 · {thought[:79]}…"
+
+
+def test_verbose_round_progress_keeps_prefixes_of_oversized_queries_and_urls() -> None:
+    module = _load_tools_module()
+    query = "primary-source-" * 25
+    url = "https://example.com/" + "x" * 345
+    event = {
+        "round": 2,
+        "max_rounds": 9,
+        "confidence": 0.3,
+        "search_queries": [{"query": query, "kind": "web"}],
+        "read_urls": [url, "https://example.org/source"],
+    }
+
+    assert module._format_round_progress(event, verbose=True).splitlines() == [
+        "round 2/9 · 0.30",
+        f"{('Queries: [web] ' + query)[:349]}…",
+        f"{('URLs: ' + url)[:349]}…",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_ground_fn_is_wired_into_loop_kwargs() -> None:
     module = _load_tools_module()
@@ -505,7 +532,7 @@ async def test_verbose_progress_keeps_recent_rounds_within_preview_budget() -> N
     async def fake_loop(**kwargs: Any) -> Any:
         for num in range(1, 7):
             await kwargs["emit_fn"](
-                {"round": num, "max_rounds": 6, "confidence": 0.5, "read_urls": [url, url + "y" * 1000]},
+                {"round": num, "max_rounds": 6, "confidence": 0.5, "read_urls": [url]},
             )
         return _result(module, rounds_used=6)
 
@@ -521,7 +548,7 @@ async def test_verbose_progress_keeps_recent_rounds_within_preview_budget() -> N
     assert result["status"] == "ok"
     assert len(updates) == 7
     assert all(len(text) <= 1000 for text in updates)
-    assert updates[-1] == "\n".join(f"round {num}/6 · 0.50\nURLs: {url}; …" for num in (4, 5, 6))
+    assert updates[-1] == "\n".join(f"round {num}/6 · 0.50\nURLs: {url}" for num in (4, 5, 6))
 
 
 @pytest.mark.asyncio
