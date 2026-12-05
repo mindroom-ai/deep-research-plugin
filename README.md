@@ -45,7 +45,7 @@ agents:
 ```
 
 Update later with `mindroom plugins update deep-research-plugin`.
-Requires a version of MindRoom that exports `report_tool_progress` in `mindroom.plugin_api`.
+Requires MindRoom Plugin API 1.54 or later in the 1.x series for `mindroom.plugin_api.report_tool_progress`.
 No extra Python dependencies or external research services are required.
 
 ## Tools
