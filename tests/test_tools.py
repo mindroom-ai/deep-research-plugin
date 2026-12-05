@@ -415,12 +415,11 @@ async def test_parallel_researchers_share_rolling_progress_in_heavy_mode() -> No
     assert result["status"] == "ok"
     single_mock.assert_not_called()
     sender.assert_not_called()
-    assert len(updates) == 5
+    assert len(updates) == 4
     lines = updates[-1].splitlines()
     assert lines[0] == "Starting deep research · round limit: 3 · 3 researchers"
-    assert set(lines[1:-1]) == {f"researcher {num} · round 1/3 · 0.50" for num in range(1, 4)}
-    assert lines[-1] == "Deep research complete · rounds: 3 · confident"
-    assert updates == ["\n".join(lines[:count]) for count in range(1, 6)]
+    assert set(lines[1:]) == {f"researcher {num} · round 1/3 · 0.50" for num in range(1, 4)}
+    assert updates == ["\n".join(lines[:count]) for count in range(1, 5)]
 
 
 def test_round_progress_includes_researcher_prefix_in_heavy_mode() -> None:
@@ -459,7 +458,7 @@ async def test_verbosity_controls_rolling_tool_progress(verbosity: str) -> None:
             await emit(
                 {
                     "round": 1,
-                    "max_rounds": 3,
+                    "max_rounds": 7,
                     "thought": "Read\n\tprimary sources",
                     "confidence": 0.5,
                     "open_questions": 1,
@@ -467,8 +466,9 @@ async def test_verbosity_controls_rolling_tool_progress(verbosity: str) -> None:
                     "read_urls": ["https://example.com/source"],
                 },
             )
-            await emit({"round": 2, "max_rounds": 3, "confidence": 0.82})
-        return _result(module, rounds_used=2)
+            for num in range(2, 8):
+                await emit({"round": num, "max_rounds": 7, "confidence": 0.82})
+        return _result(module, rounds_used=7)
 
     with (
         tool_runtime_context(_tool_context(sender=sender)),
@@ -477,23 +477,22 @@ async def test_verbosity_controls_rolling_tool_progress(verbosity: str) -> None:
         patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
         patch.object(module, "run_research_loop", side_effect=fake_loop),
     ):
-        result = json.loads(await tools.deep_research("What?", max_rounds=3, verbosity=verbosity))
+        result = json.loads(await tools.deep_research("What?", max_rounds=7, verbosity=verbosity))
 
     assert result["status"] == "ok"
     sender.assert_not_called()
     if verbosity == "silent":
         assert updates == []
         return
-    first_round = "round 1/3 · 0.50 · 1 open · Read primary sources"
+    first_round = "round 1/7 · 0.50 · 1 open · Read primary sources"
     if verbosity == "verbose":
         first_round += "\nQueries: [web] test query\nURLs: https://example.com/source"
     entries = [
-        "Starting deep research · round limit: 3",
+        "Starting deep research · round limit: 7",
         first_round,
-        "round 2/3 · 0.82",
-        "Deep research complete · rounds: 2 · confident",
+        *(f"round {num}/7 · 0.82" for num in range(2, 8)),
     ]
-    assert updates == ["\n".join(entries[:count]) for count in range(1, 5)]
+    assert updates == ["\n".join(entries[:count]) for count in range(1, len(entries) + 1)]
 
 
 @pytest.mark.asyncio
@@ -520,11 +519,9 @@ async def test_verbose_progress_keeps_recent_rounds_within_preview_budget() -> N
         result = json.loads(await tools.deep_research("What?", max_rounds=6, verbosity="verbose"))
 
     assert result["status"] == "ok"
-    assert len(updates) == 8
+    assert len(updates) == 7
     assert all(len(text) <= 1000 for text in updates)
-    assert "round 1/6" not in updates[-1]
-    assert updates[-1].startswith("round ")
-    assert updates[-1].endswith(f"round 6/6 · 0.50\nURLs: {url}; …\nDeep research complete · rounds: 6 · confident")
+    assert updates[-1] == "\n".join(f"round {num}/6 · 0.50\nURLs: {url}; …" for num in (4, 5, 6))
 
 
 @pytest.mark.asyncio
@@ -1163,6 +1160,7 @@ async def test_a_search_kind_the_tool_lacks_is_dropped_and_falls_back_to_web() -
 async def test_a_run_whose_every_search_failed_and_found_no_sources_is_an_error() -> None:
     module = _load_tools_module()
     tools = module.DeepResearchTools()
+    updates: list[str] = []
     failed = _result(module)
     failed.sources = []
     failed.sources_used = 0
@@ -1171,15 +1169,17 @@ async def test_a_run_whose_every_search_failed_and_found_no_sources_is_an_error(
 
     with (
         tool_runtime_context(_tool_context(sender=AsyncMock())),
+        tool_progress_reporter(updates.append),
         patch.object(module, "build_model_provider", return_value=object()),
         patch.object(module, "get_tool_by_name", side_effect=_tool_by_name),
         patch.object(module, "run_research_loop", AsyncMock(return_value=failed)),
     ):
-        result = json.loads(await tools.deep_research("What?"))
+        result = json.loads(await tools.deep_research("What?", max_rounds=1))
 
     assert result["status"] == "error"
     assert result["message"] == "Every search failed, so deep_research found no sources."
     assert result["warnings"] == ["seed search failed: quota exceeded"]
+    assert updates == ["Starting deep research · round limit: 1"]
 
 
 @pytest.mark.asyncio

@@ -833,7 +833,7 @@ class DeepResearchTools(Toolkit):
             title, text = _extract_text_from_website_payload(await _call_tool_function(read_url, url))
             return Page(url=url, title=title or url, text=_truncate(text, page_char_limit))
 
-        progress_entries: deque[str] = deque(maxlen=6)
+        progress_entries: deque[str] = deque()
 
         def report_progress(entry: str) -> None:
             # Reports replace the preview. Keep whole entries and don't yield between appending and reporting.
@@ -873,9 +873,6 @@ class DeepResearchTools(Toolkit):
                 result = await run_heavy_research_loop(researchers=parallel_researchers, **loop_kwargs)
             else:
                 result = await run_research_loop(**loop_kwargs)
-            if verbosity != "silent":
-                stopped_reason = result.stopped_reason.replace("_", " ")
-                report_progress(f"Deep research complete · rounds: {result.rounds_used} · {stopped_reason}")
             result.elapsed_seconds = time.monotonic() - wrapper_start
             result.warnings = channel_warnings + result.warnings
         except Exception as exc:
