@@ -32,7 +32,16 @@ Ask one hard question and `deep_research` searches, reads primary sources, compr
 mindroom plugins install deep-research-plugin
 ```
 
-Make sure Serper has an API key configured (or override `search_tool` below), then enable the plugin and attach `deep_research` to an agent in `config.yaml`:
+Before running live research:
+
+- **Model:** Research uses the calling agent's active model by default, falling back to the model MindRoom resolves for the turn.
+  Configure that model in MindRoom with any credentials its provider requires.
+  When calling `deep_research`, pass a configured alias from `models:` as `model` to override the main research model, or as `extract_model` or `ground_model` to route those steps separately.
+- **Search:** The default backend is MindRoom's built-in [Serper tool](https://docs.mindroom.chat/tools/web-search/#serper), which needs a Serper API key configured in MindRoom's tool settings.
+  To run without Serper, set `search_tool` to another registered search backend and, if needed, set `search_function` (see [Settings](#settings)).
+  `search_channels` adds backends but does not replace the primary search backend.
+
+Add the plugin and agent entries to an existing `config.yaml` with `models.default` configured:
 
 ```yaml
 plugins:
@@ -40,13 +49,14 @@ plugins:
 
 agents:
   researcher:
+    display_name: Researcher
     tools:
       - deep_research
 ```
 
 Update later with `mindroom plugins update deep-research-plugin`.
 Requires MindRoom Plugin API 1.55 or later in the 1.x series for `mindroom.plugin_api.report_tool_progress`.
-No extra Python dependencies or external research services are required.
+The plugin has no Python package dependencies of its own; the built-in Serper and `website` toolkits use MindRoom's dependencies.
 
 ## Tools
 
@@ -133,11 +143,14 @@ flowchart TD
 <details>
 <summary><b>Custom search backends and extra channels</b></summary>
 
-Any registered MindRoom tool can replace Serper or serve as an extra named channel (e.g., an internal wiki, document index, or chat search). Because MindRoom validates per-agent `string[]` overrides as lists of strings, author structured `search_channels` entries as JSON object strings on an agent's tool entry:
+A registered MindRoom tool with a compatible search function can replace Serper or serve as an extra named channel (e.g., an internal wiki, document index, or chat search).
+This example replaces the `researcher` entry from Quick start and assumes the named search tools are already registered and configured.
+Use JSON object strings for structured `search_channels` entries because MindRoom validates per-agent `string[]` overrides as lists of strings:
 
 ```yaml
 agents:
   researcher:
+    display_name: Researcher
     tools:
       - deep_research:
           search_tool: my_search      # default: serper
@@ -158,7 +171,7 @@ agents:
 <details>
 <summary><b>Prior art</b></summary>
 
-Adapts ideas from two open research systems onto MindRoom's existing models and tools — no dedicated research models, GPUs, or extra services:
+Adapts ideas from two open research systems to MindRoom's configured models and tools:
 
 - [Tongyi DeepResearch](https://github.com/Alibaba-NLP/DeepResearch) (Alibaba) — IterResearch round loop (plan → act → compress), round/wall-clock budgets, and heavy mode's Research-Synthesis pattern.
 - [Lunon Deep Research](https://github.com/LunonAI/lunon-deep-research) (Lunon) — fail-soft degradation at every step, grounding gate with single regeneration, evidence-gated stopping, snippet fallbacks, and role-based model routing.
